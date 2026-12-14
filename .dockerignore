@@ -1,0 +1,8 @@
+node_modules
+logs
+test
+.env
+.env.*
+.git
+*.md
+!LICENSE-TERCEIROS.md

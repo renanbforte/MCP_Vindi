@@ -1,6 +1,6 @@
 {
   "name": "mcp-vindi-qive",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP da Vindi (Qive): leitura e edição da plataforma de recorrência",
   "main": "src/index.js",
   "directories": {
@@ -10,7 +10,8 @@
     "start": "node src/index.js",
     "test": "node test/teste.js",
     "validar": "node test/validar-real.js",
-    "validar:escrita": "node test/validar-escrita-sandbox.js"
+    "validar:escrita": "node test/validar-escrita-sandbox.js",
+    "start:http": "node src/index.js --http"
   },
   "license": "UNLICENSED",
   "type": "module",

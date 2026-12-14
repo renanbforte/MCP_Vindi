@@ -1,6 +1,8 @@
 // Teste ponta a ponta: sobe a Vindi simulada, inicia o MCP via stdio e chama as ferramentas.
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, rmSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -149,6 +151,74 @@ await caso("com VINDI_PERMITIR_ESCRITA=false, escrita é recusada e leitura func
   await ro.close();
 });
 
+// ---------- Modo HTTP (como o n8n se conecta) ----------
+const TOKEN = "t".repeat(16) + "0123456789abcdef0123456789abcdef";
+const PORTA = 38000 + Math.floor(Math.random() * 1000);
+const envHttp = {
+  ...process.env,
+  VINDI_API_KEY: CHAVE_TESTE,
+  VINDI_BASE_URL: mock.url,
+  VINDI_PERMITIR_ESCRITA: "true",
+  VINDI_LOG_AUDITORIA: logAuditoria,
+  VINDI_ENV_ARQUIVO: "nenhum",
+  MCP_PORTA: String(PORTA),
+};
+
+await caso("modo HTTP não sobe sem MCP_TOKEN forte", async () => {
+  const r = spawnSync(process.execPath, [join(raiz, "src", "index.js"), "--http"], { env: { ...envHttp, MCP_TOKEN: "curto" }, encoding: "utf8", timeout: 10000 });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /MCP_TOKEN/);
+});
+
+const proc = spawn(process.execPath, [join(raiz, "src", "index.js"), "--http"], { env: { ...envHttp, MCP_TOKEN: TOKEN } });
+await new Promise((ok, falha) => {
+  const t = setTimeout(() => falha(new Error("servidor HTTP não subiu")), 10000);
+  proc.stderr.on("data", (d) => String(d).includes("pronto (http)") && (clearTimeout(t), ok()));
+});
+const base = `http://127.0.0.1:${PORTA}`;
+
+await caso("HTTP: /health responde sem token", async () => {
+  const r = await fetch(`${base}/health`);
+  assert.equal(r.status, 200);
+});
+
+await caso("HTTP: /mcp recusa sem token e com token errado", async () => {
+  const corpo = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const h = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+  assert.equal((await fetch(`${base}/mcp`, { method: "POST", headers: h, body: corpo })).status, 401);
+  assert.equal((await fetch(`${base}/mcp`, { method: "POST", headers: { ...h, Authorization: "Bearer errado" }, body: corpo })).status, 401);
+});
+
+const clienteHttp = async () => {
+  const cli = new Client({ name: "n8n-simulado", version: "1.0.0" });
+  await cli.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${TOKEN}` } } }));
+  return cli;
+};
+
+await caso("HTTP: lista as ferramentas e consulta com token", async () => {
+  const h = await clienteHttp();
+  const { tools } = await h.listTools();
+  assert.equal(tools.length, totalFerramentas);
+  const r = json(await h.callTool({ name: "list_customers", arguments: { code: "CLI-2" } }));
+  assert.equal(r.itens[0].code, "CLI-2");
+  await h.close();
+});
+
+await caso("HTTP: prévia, execução e bloqueio de repetição entre conexões diferentes", async () => {
+  const h1 = await clienteHttp();
+  const p = json(await h1.callTool({ name: "update_customer", arguments: { id: 2, notes: "via n8n" } }));
+  assert.equal(p.previa, true);
+  const e = json(await h1.callTool({ name: "update_customer", arguments: { id: 2, notes: "via n8n", confirm: true } }));
+  assert.equal(e.executado, true);
+  await h1.close();
+  const h2 = await clienteHttp();
+  const b = await h2.callTool({ name: "update_customer", arguments: { id: 2, notes: "via n8n", confirm: true } });
+  assert.equal(b.isError, true);
+  assert.match(b.content[0].text, /Bloqueado/);
+  await h2.close();
+});
+
+proc.kill();
 mock.fechar();
 rmSync(logAuditoria, { force: true });
 console.log(`${totalFerramentas} ferramentas expostas\n` + resultados.join("\n"));

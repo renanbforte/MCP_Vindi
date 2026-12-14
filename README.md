@@ -13,6 +13,7 @@ Permite que um agente de IA (Claude Code, Claude Desktop, Cursor e outros) **con
 3. [Como funciona](#3-como-funciona)
 4. [Segurança](#4-segurança)
 5. [Instalação passo a passo](#5-instalação-passo-a-passo)
+   - [5A. Usar no n8n (modo HTTP)](#5a-usar-no-n8n-modo-http)
 6. [Configuração](#6-configuração)
 7. [Ferramentas disponíveis](#7-ferramentas-disponíveis)
 8. [Dicas de uso](#8-dicas-de-uso)
@@ -28,7 +29,14 @@ Permite que um agente de IA (Claude Code, Claude Desktop, Cursor e outros) **con
 
 **MCP** (Model Context Protocol) é um padrão aberto para ligar agentes de IA a sistemas externos. Funciona como uma tomada: este projeto é a tomada da Vindi. Depois de instalado, o agente passa a ter ferramentas como `list_bills` ou `cancel_subscription` e decide quando usá-las a partir do que você pede em linguagem natural.
 
-O MCP roda **no seu computador**. Ele recebe o pedido do agente, chama a API oficial da Vindi com a chave da empresa e devolve a resposta.
+O MCP tem dois modos:
+
+| Modo | Para quem | Onde roda |
+|---|---|---|
+| **stdio** (padrão) | Claude Code, Claude Desktop, Cursor | No seu computador, iniciado pelo próprio agente |
+| **HTTP** | n8n e outros clientes remotos | Num servidor ligado o tempo todo, com endereço `/mcp` protegido por token |
+
+Nos dois casos, ele recebe o pedido do agente, chama a API oficial da Vindi com a chave da empresa e devolve a resposta.
 
 ## 2. O que dá para pedir ao agente
 
@@ -159,6 +167,86 @@ Troque `C:\caminho\para` pelo local onde você clonou o projeto. Depois, abra um
 }
 ```
 
+## 5A. Usar no n8n (modo HTTP)
+
+O n8n roda num servidor e não alcança um programa no seu computador. Por isso, para um **AI Agent** do n8n usar a Vindi, o MCP precisa rodar no **modo HTTP**, num servidor ligado o tempo todo. O n8n se conecta a ele pelo nó **MCP Client Tool**.
+
+```mermaid
+flowchart LR
+    N[n8n<br/>AI Agent + MCP Client Tool] -->|HTTPS + token| M[MCP da Vindi<br/>modo HTTP, num servidor]
+    M -->|API oficial| V[(Vindi)]
+```
+
+### Passo 1: gerar o token de acesso
+
+O token é a senha que o n8n usa para chamar o MCP. Gere um aleatório:
+
+```powershell
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+Guarde-o no cofre de segredos do time. Ele vai em dois lugares: no servidor do MCP (`MCP_TOKEN`) e numa credencial do n8n.
+
+### Passo 2: hospedar o MCP
+
+O repositório tem um `Dockerfile` pronto. Na plataforma escolhida (servidor da empresa, o mesmo ambiente do n8n ou um serviço de containers), rode a imagem com estas variáveis, de preferência cadastradas como **segredos da plataforma**:
+
+| Variável | Valor |
+|---|---|
+| `VINDI_API_KEY` | chave privada da Vindi |
+| `VINDI_AMBIENTE` | `producao` (ou `sandbox` para testar) |
+| `VINDI_PERMITIR_ESCRITA` | `false` para começar (só leitura) |
+| `MCP_TOKEN` | o token do passo 1 (mínimo 32 caracteres) |
+
+```powershell
+docker build -t mcp-vindi .
+```
+
+```powershell
+docker run -d --name mcp-vindi -p 3000:3000 -e VINDI_API_KEY -e VINDI_AMBIENTE=producao -e VINDI_PERMITIR_ESCRITA=false -e MCP_TOKEN -v mcp-vindi-logs:/app/logs mcp-vindi
+```
+
+O `-v mcp-vindi-logs:/app/logs` preserva a auditoria quando o container é recriado.
+
+Sem Docker, o modo HTTP também sobe com Node: `npm run start:http`, com as mesmas variáveis. Nesse caso, defina `MCP_HOST=0.0.0.0` para aceitar conexões de fora da máquina.
+
+**Requisitos do servidor:**
+
+- **HTTPS obrigatório.** O token não pode trafegar sem criptografia. Coloque o MCP atrás do HTTPS da plataforma ou de um proxy (nginx, Caddy, load balancer).
+- **Acessível pelo n8n.** Se possível, libere só os IPs do n8n.
+- **Teste de vida:** `GET /health` responde `{"status":"ok"}` sem token, para o monitoramento da plataforma.
+
+### Passo 3: configurar o agente no n8n
+
+1. Num workflow, adicione um **AI Agent** (com o modelo de IA que o time usa).
+2. Em **Tools** do agente, adicione **MCP Client Tool**.
+3. Preencha:
+   - **Endpoint:** `https://<endereço-do-servidor>/mcp`
+   - **Server Transport:** `HTTP Streamable`
+   - **Authentication:** `Bearer Auth`, com uma credencial nova contendo o token do passo 1
+   - **Tools to Include:** `Selected`, marcando só as ferramentas que esse agente precisa. Para um agente de consulta, marque só as `list_*`, `get_*` e `vindi_get`.
+4. Teste no chat do workflow: "Quantas assinaturas ativas temos?"
+
+### Alterações pelo n8n
+
+No Claude Code, você vê a prévia e aprova cada mudança. Num agente do n8n, principalmente nos automáticos, pode não haver ninguém para aprovar. Recomendações:
+
+- Mantenha `VINDI_PERMITIR_ESCRITA=false` no servidor usado pelo n8n até haver um fluxo com aprovação humana.
+- Se precisar de alterações, use um segundo servidor, com outro token, só para os workflows que têm uma etapa de aprovação (ex.: o agente gera a prévia, um humano aprova no Slack e só então o workflow chama com `confirm: true`).
+- Em **Tools to Include**, nunca marque ferramentas de alteração num agente que conversa com pessoas de fora do time financeiro.
+
+### Como o modo HTTP se protege
+
+| Proteção | Detalhe |
+|---|---|
+| Token obrigatório | Sem `MCP_TOKEN` (mínimo 32 caracteres), o servidor não sobe. Pedido sem o token certo recebe 401 e fica registrado no log. |
+| Comparação segura | O token é comparado em tempo constante, o que impede descobrir o token medindo o tempo de resposta. |
+| Sem sessão | Cada chamada é independente: nada fica aberto entre pedidos. |
+| Limite de tamanho | Pedidos acima de 1 MB são recusados. |
+| Mesmas travas do stdio | Escrita desligada por padrão, prévia, auditoria e bloqueio de repetição valem igual, inclusive entre chamadas diferentes. |
+
+**Validado em 14/12/2026:** o modo HTTP foi testado localmente contra a Vindi real (consulta de assinaturas ativas, com a escrita recusada) e com o cliente MCP oficial, que é o mesmo protocolo do n8n. A imagem Docker ainda não foi montada e o nó do n8n ainda não foi ligado a um servidor publicado.
+
 ## 6. Configuração
 
 Todas as opções podem ficar no `.env` ou ser passadas como variáveis de ambiente. Uma variável de ambiente já definida tem prioridade sobre o `.env`.
@@ -173,6 +261,10 @@ Todas as opções podem ficar no `.env` ou ser passadas como variáveis de ambie
 | `VINDI_TIMEOUT_MS` | não | `45000` | Tempo máximo de espera por chamada |
 | `VINDI_ENV_ARQUIVO` | não | `.env` da pasta do projeto | Outro arquivo de configuração; `nenhum` desliga a leitura |
 | `VINDI_BASE_URL` | não | — | Troca o endereço da API (só para testes) |
+| `MCP_TRANSPORTE` | não | `stdio` | `http` liga o modo HTTP (o mesmo que `--http`) |
+| `MCP_TOKEN` | no modo HTTP | — | Token que os clientes enviam em `Authorization: Bearer` (mínimo 32 caracteres) |
+| `MCP_PORTA` | não | `3000` (ou `PORT`) | Porta do modo HTTP |
+| `MCP_HOST` | não | `127.0.0.1` | Interface do modo HTTP; use `0.0.0.0` para aceitar conexões de fora da máquina |
 
 Endereços usados: produção `https://app.vindi.com.br/api/v1` e sandbox `https://sandbox-app.vindi.com.br/api/v1`.
 
@@ -262,7 +354,7 @@ O teste criou registros marcados "MCP Teste <data>" e só mexeu neles.
 
 | Comando | O que faz | Precisa de chave? |
 |---|---|---|
-| `npm test` | 12 testes contra uma Vindi simulada (dados fictícios) | não |
+| `npm test` | 17 testes contra uma Vindi simulada (dados fictícios), incluindo o modo HTTP | não |
 | `npm run validar` | Chama todas as consultas na Vindi real com a escrita **forçada a desligar**. Mostra só totais e nomes de campos. | sim, no `.env` |
 | `npm run validar:escrita` | Testa as alterações **só no sandbox**: cria registros "MCP Teste", altera e limpa no fim | sim, no `.env.sandbox` |
 
@@ -285,13 +377,18 @@ O `validar:escrita` sempre usa o endereço do sandbox. Uma chave de produção �
 | `Bloqueado: a mesma operação ... foi executada há Xs` | Repetição idêntica em menos de 2 minutos | Se for proposital, o agente repete com `repeat: true` |
 | `Vindi respondeu 422: ...` | A Vindi recusou pela regra de negócio (ex.: estornar cobrança não paga) | Leia o campo e a mensagem; em geral, é a situação do registro |
 | O agente não mostra as ferramentas da Vindi | MCP não registrado ou Node fora do PATH | Refaça o passo 5.5 e abra uma conversa nova |
+| n8n: `401 Não autorizado` | Token errado ou credencial do tipo errado no MCP Client Tool | Confira se a credencial é `Bearer Auth` e se o token é igual ao `MCP_TOKEN` do servidor |
+| n8n: não conecta / tempo esgotado | Servidor fora do ar, endereço sem `/mcp`, ou firewall | Abra `https://<servidor>/health` no navegador; confira o endereço e a liberação de rede |
+| `Modo HTTP exige MCP_TOKEN` | Faltou o token ou ele tem menos de 32 caracteres | Gere um com o comando do passo 1 da seção 5A |
 
 ## 12. Estrutura do projeto
 
 ```
 mcp-vindi/
+├── Dockerfile                # Imagem para hospedar no modo HTTP (n8n)
+├── .dockerignore             # Mantém chaves, logs e testes fora da imagem
 ├── src/
-│   ├── index.js              # Ponto de entrada: lê o .env, sobe o servidor MCP
+│   ├── index.js              # Ponto de entrada: lê o .env, sobe o MCP em stdio ou HTTP (com token)
 │   ├── vindi.js              # Cliente da API: autenticação, tempo limite, limite de chamadas, erros
 │   ├── ferramentas.js        # As 37 ferramentas: parâmetros, prévia e confirmação
 │   └── guarda.js             # Auditoria, mascaramento de dados e bloqueio de repetição
